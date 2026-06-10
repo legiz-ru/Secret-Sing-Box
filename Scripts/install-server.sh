@@ -1043,6 +1043,70 @@ generate_pass() {
     user_key="1$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 9)"
 }
 
+mihomo_template_url="https://raw.githubusercontent.com/A-Zuro/Secret-Sing-Box/master/Config-Templates/client-mihomo.yaml"
+mihomo_manifest_url="https://raw.githubusercontent.com/A-Zuro/Secret-Sing-Box/master/Config-Templates/mihomo-rulesets.list"
+
+download_mihomo_rule_sets() {
+    local manifest name url
+    manifest=$(wget -qO- "${mihomo_manifest_url}")
+    [[ -z $manifest ]] && return 0
+    mkdir -p /var/www/${rulesetpath}
+    while read -r name url
+    do
+        [[ -z $name || -z $url ]] && continue
+        [[ -f /var/www/${rulesetpath}/${name} ]] && continue
+        wget -q -O /var/www/${rulesetpath}/${name}.1 "${url}" && mv -f /var/www/${rulesetpath}/${name}.1 /var/www/${rulesetpath}/${name} || rm -f /var/www/${rulesetpath}/${name}.1
+    done <<< "${manifest}"
+}
+
+# Builds a per-user mihomo (clash.meta) config from template-mihomo.yaml.
+# Proxy fields are mapped from the sing-box trojan/vless outbound the same way
+# moshen's convert/singbox.go maps them (trojan -> sni, vless -> servername,
+# ws / httpupgrade -> network: ws, multiplex -> smux).
+# Args: $1 out_file  $2 trojan_password  $3 vless_uuid (empty -> trojan only)
+generate_mihomo_config() {
+    local out="$1" m_trjpass="$2" m_uuid="$3"
+    local tmpl="/var/www/${subspath}/template-mihomo.yaml"
+    [[ ! -s $tmpl ]] && return 0
+    local nl=$'\n' proxies_block names_block
+
+    mk_block() {
+        local nm="$1" tp="$2" secret="$3" path="$4" sni_key="sni" cred_key="password"
+        [[ "$tp" == "vless" ]] && { sni_key="servername"; cred_key="uuid"; }
+        printf '  - name: %s\n' "$nm"
+        printf '    type: %s\n' "$tp"
+        printf '    server: %s\n' "$domain"
+        printf '    port: 443\n'
+        printf '    %s: "%s"\n' "$cred_key" "$secret"
+        printf '    udp: true\n'
+        [[ "$tp" == "vless" ]] && printf '    tls: true\n'
+        printf '    %s: %s\n' "$sni_key" "$domain"
+        if [[ "$m_transport" == "ws" ]]
+        then
+            printf '    network: ws\n    ws-opts:\n      path: /%s\n' "$path"
+        elif [[ "$m_transport" == "httpupgrade" ]]
+        then
+            printf '    network: ws\n    ws-opts:\n      path: /%s\n      v2ray-http-upgrade: true\n' "$path"
+        fi
+        printf '    smux:\n      enabled: true\n      protocol: smux\n      padding: true\n'
+    }
+
+    proxies_block=$(mk_block "Trojan" trojan "${m_trjpass}" "${trojanpath}")
+    names_block="      - Trojan"
+    if [[ -n $m_uuid ]]
+    then
+        proxies_block+="${nl}$(mk_block "VLESS" vless "${m_uuid}" "${vlesspath}")"
+        names_block+="${nl}      - VLESS"
+    fi
+
+    awk -v p="${proxies_block}" -v n="${names_block}" '
+        $0=="# __MIHOMO_PROXIES__"     { print p; next }
+        $0=="# __MIHOMO_PROXY_NAMES__" { print n; next }
+        { print }
+    ' "${tmpl}" > "${out}"
+    sed -i -e "s/__SSB_DOMAIN__/${domain}/g" -e "s/__SSB_RULESET__/${rulesetpath}/g" "${out}"
+}
+
 download_rule_sets() {
     mkdir -p /var/www/${rulesetpath}
     wget -P /var/www/${rulesetpath} https://raw.githubusercontent.com/FPPweb3/sb-rule-sets/main/torrent-clients.json
@@ -1060,6 +1124,8 @@ download_rule_sets() {
         ruleset=$(jq -r ".route.rule_set[${ruleset_ind}].path" /etc/sing-box/config.json | cut -d "/" -f 5)
         [[ ! -f /var/www/${rulesetpath}/${ruleset} ]] && wget -P /var/www/${rulesetpath} https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/${ruleset}
     done
+
+    download_mihomo_rule_sets
 
     chmod -R 755 /var/www/${rulesetpath}
     wget -O /usr/local/bin/rsupdate https://raw.githubusercontent.com/A-Zuro/Secret-Sing-Box/master/Scripts/ruleset-update.sh
@@ -1837,6 +1903,16 @@ setup_sing_box() {
         echo "$(jq "del(.outbounds[${outbound_num}].transport.type, .outbounds[${outbound_num}].transport.path)" /var/www/${subspath}/${user_key}-TRJ-CLIENT.json)" > /var/www/${subspath}/${user_key}-TRJ-CLIENT.json
     fi
 
+    wget -q -O /var/www/${subspath}/template-mihomo.yaml ${mihomo_template_url}
+    if [[ "$variant" == "1" ]]
+    then
+        [[ "$transport" == "2" ]] && m_transport="httpupgrade" || m_transport="ws"
+        generate_mihomo_config /var/www/${subspath}/${user_key}-MIHOMO.yaml "${trjpass}" "${uuid}"
+    else
+        m_transport="tcp"
+        generate_mihomo_config /var/www/${subspath}/${user_key}-MIHOMO.yaml "${trjpass}" ""
+    fi
+
     download_rule_sets
     systemctl restart sing-box.service
     systemctl enable sing-box.service
@@ -2388,11 +2464,13 @@ final_text_ru() {
         echo -e "${textcolor}Конфиги для клиента доступны по ссылкам:${clear}"
         echo "https://${domain}/${subspath}/${user_key}-TRJ-CLIENT.json"
         echo "https://${domain}/${subspath}/${user_key}-VLESS-CLIENT.json"
+        echo "https://${domain}/${subspath}/${user_key}-MIHOMO.yaml"
     else
         echo "Чтобы этот вариант настройки работал, проксирование через CDN должно быть отключено"
         echo ""
         echo -e "${textcolor}Конфиг для клиента доступен по ссылке:${clear}"
         echo "https://${domain}/${subspath}/${user_key}-TRJ-CLIENT.json"
+        echo "https://${domain}/${subspath}/${user_key}-MIHOMO.yaml"
     fi
     echo ""
     echo -e "${textcolor}Страница выдачи подписок пользователей:${clear}"
@@ -2440,11 +2518,13 @@ final_text_en() {
         echo -e "${textcolor}Client configs are available here:${clear}"
         echo "https://${domain}/${subspath}/${user_key}-TRJ-CLIENT.json"
         echo "https://${domain}/${subspath}/${user_key}-VLESS-CLIENT.json"
+        echo "https://${domain}/${subspath}/${user_key}-MIHOMO.yaml"
     else
         echo "For this setup method to work, the traffic should not be proxied through CDN"
         echo ""
         echo -e "${textcolor}Client config is available here:${clear}"
         echo "https://${domain}/${subspath}/${user_key}-TRJ-CLIENT.json"
+        echo "https://${domain}/${subspath}/${user_key}-MIHOMO.yaml"
     fi
     echo ""
     echo -e "${textcolor}Subscription page:${clear}"
